@@ -976,6 +976,119 @@ Do you want to replace it?`, item.name), { modal: true }, skipAllLabel, overwrit
       }
     }),
 
+    vscode.commands.registerCommand(`code-for-ibmi.downloadSrcPf`, async (node: ObjectItem, nodes?: (ObjectItem)[]) => {
+      const contentApi = getContent();
+      const connection = getConnection();
+      const config = getConfig();
+      let subFolder = '';
+      let locationChoosen = false;
+      let downloadLocationURI: vscode.Uri | undefined;
+
+      //Gather all the members
+      let members: IBMiMember[] = [];
+      for (const item of (nodes || [node])) {
+        subFolder = item.object.name;
+        if ("object" in item) {
+          members = [];
+          members.push(...await contentApi.getMemberList({ library: item.object.library, sourceFile: item.object.name }));
+
+          if (!locationChoosen) {
+            locationChoosen = true;
+              downloadLocationURI = (await vscode.window.showOpenDialog({
+                canSelectMany: false,
+                canSelectFiles: false,
+                canSelectFolders: true,
+                defaultUri: vscode.Uri.file(connection.getLastDownloadLocation())
+              }))?.[0];
+          }
+
+          if (downloadLocationURI) {
+            //Remove double entries and map to { path, copy } object
+            const toBeDownloaded = members
+              .filter((member, index, list) => list.findIndex(m => m.library === member.library && m.file === member.file && m.name === member.name) === index)
+              .sort((m1, m2) => m1.name.localeCompare(m2.name))
+              .map(member => ({ member, path: Tools.qualifyPath(member.library, member.file, member.name, member.asp), name: `${member.name}.${member.extension || "MBR"}`, copy: true }));
+            for (const item of toBeDownloaded) {
+              if (item.member.text != null) {
+                item.member.text = item.member.text.replaceAll('.', '')
+                                                   .replaceAll('-', '_')
+                                                   .replaceAll(',', '_')
+                                                   .replaceAll(';', '_')
+                                                   .replaceAll('&', '')
+                                                   .replaceAll('+', '')
+                                                   .replaceAll('?', '')
+                                                   .replaceAll('!', '')
+                                                   .replaceAll('^', ' ')
+                                                   .replaceAll('/', '_')
+                                                   .replaceAll('\\', '_')
+                                                   .replaceAll(`'`,'')
+                                                   .replaceAll(`"`,'')
+                                                   .replaceAll(':', '')
+                                                   .replaceAll('<', '')
+                                                   .replaceAll('>', '')
+                                                   .replaceAll('*', '')
+                                                   .replaceAll('  ', ' ');
+              }
+              if (item.member.extension === null || item.member.extension === undefined || item.member.extension === '') {
+                item.member.extension = 'TXT';
+              }
+            }
+            var downloadLocation = downloadLocationURI.path;
+            downloadLocation = downloadLocation + '/' + subFolder;
+
+            vscode.window.showInformationMessage(vscode.l10n.t(`Downloading to {0}`, downloadLocation));
+
+            createDirectory(downloadLocation);
+
+            await connection.setLastDownloadLocation(downloadLocation);
+
+            //Ask what do to with existing files in the target directory
+            let overwriteAll = false;
+            let skipAll = false;
+            const overwriteLabel = vscode.l10n.t(`Overwrite`);
+            const overwriteAllLabel = vscode.l10n.t(`Overwrite all`);
+            const skipAllLabel = vscode.l10n.t(`Skip all`);
+            for (const item of toBeDownloaded) {
+              const target = path.join(Tools.fixWindowsPath(downloadLocation), item.name);
+              if (existsSync(target)) {
+                if (skipAll) {
+                  item.copy = false;
+                }
+                else if (!overwriteAll) {
+                  const answer = await vscode.window.showWarningMessage(vscode.l10n.t(`{0} already exists.
+Do you want to replace it?`, item.name), { modal: true }, skipAllLabel, overwriteLabel, overwriteAllLabel);
+                  if (answer) {
+                    overwriteAll ||= (answer === overwriteAllLabel);
+                    skipAll ||= (answer === skipAllLabel);
+                    item.copy = !skipAll && (overwriteAll || answer === overwriteLabel);
+                  }
+                  else {
+                    //Abort!
+                    vscode.window.showInformationMessage(vscode.l10n.t(`Members download cancelled.`));
+                    return;
+                  }
+                }
+              }
+            }
+
+            // Download members
+            await connection.withTempDirectory(async directory => {
+              const copyToStreamFiles = toBeDownloaded.filter(item => item.copy).map(item =>
+                  [
+                    //`@QSYS/CPYF FROMFILE(${item.member.library}/${item.member.file}) TOFILE(QTEMP/QTEMPSRC) FROMMBR(${item.member.name}) TOMBR(TEMPMBR) MBROPT(*REPLACE) CRTFILE(*YES);`,
+                    `@QSYS/CPYTOSTMF FROMMBR('${Tools.qualifyPath(item.member.library, item.member.file, item.member.name)}') TOSTMF('${directory}/${item.member.name.toLocaleLowerCase()}-${item.member.text}.${item.member.extension}') STMFOPT(*REPLACE) STMFCCSID(1208) DBFCCSID(${config.sourceFileCCSID});`
+                  ])
+                .join("\n");
+              await connection.runSQL(copyToStreamFiles);
+              await connection.getContent().downloadDirectory(downloadLocation!, directory);
+              vscode.window.showInformationMessage(vscode.l10n.t(`Members download complete for {0}.`, downloadLocation), vscode.l10n.t(`Open`))
+                .then(open => open ? vscode.commands.executeCommand('revealFileInOS', downloadLocationURI) : undefined);
+            });
+          }
+        }
+      }
+    }),
+
     vscode.commands.registerCommand(`code-for-ibmi.searchSourceFile`, async (node?: ObjectItem, nodes?: ObjectItem[]) => {
       const parameters: SearchParameters[] = [];
 
@@ -1114,7 +1227,7 @@ Do you want to replace it?`, item.name), { modal: true }, skipAllLabel, overwrit
           IBMi.connectionManager.update(config);
           const autoRefresh = objectBrowser.autoRefresh();
 
-          if(!existsInLibl) {
+          if (!existsInLibl) {
             // Add to library list ?
             await vscode.window.showInformationMessage(vscode.l10n.t(`Would you like to add the new library to the library list?`), vscode.l10n.t(`Yes`))
               .then(async result => {
@@ -1219,12 +1332,12 @@ Do you want to replace it?`, item.name), { modal: true }, skipAllLabel, overwrit
 
           newPathOK = true;
 
-          let command:string;
+          let command: string;
 
-          if(node.object.type.toLocaleLowerCase() === `*lib`){
-            command= `CPYLIB FROMLIB(${oldObject}) TOLIB(${newObject})`;
+          if (node.object.type.toLocaleLowerCase() === `*lib`) {
+            command = `CPYLIB FROMLIB(${oldObject}) TOLIB(${newObject})`;
           } else {
-            command=`CRTDUPOBJ OBJ(${oldObject}) FROMLIB(${oldLibrary}) OBJTYPE(${node.object.type}) TOLIB(${newLibrary}) NEWOBJ(${newObject}) ${node.object.type.toLocaleLowerCase() === '*file' ? 'DATA(*YES)' : ''}`
+            command = `CRTDUPOBJ OBJ(${oldObject}) FROMLIB(${oldLibrary}) OBJTYPE(${node.object.type}) TOLIB(${newLibrary}) NEWOBJ(${newObject}) ${node.object.type.toLocaleLowerCase() === '*file' ? 'DATA(*YES)' : ''}`
           }
 
           const commandRes = await connection.runCommand({
@@ -1547,4 +1660,21 @@ async function deleteObject(object: IBMiObject) {
   }
 
   return isSuccess;
+}
+
+function createDirectory(dirPath: string): void {
+    try {
+        // Resolve to absolute path
+        var fullPath = path.resolve(dirPath).replace('C:\\C:', 'C:');
+
+        // Check if directory exists
+        if (!fs.existsSync(fullPath)) {
+            fs.mkdirSync(fullPath, { recursive: true }); // recursive ensures nested dirs are created
+            console.log(`✅ Directory created: ${fullPath}`);
+        } else {
+            console.log(`ℹ️ Directory already exists: ${fullPath}`);
+        }
+    } catch (error) {
+        console.error(`❌ Failed to create directory: ${(error as Error).message}`);
+    }
 }
